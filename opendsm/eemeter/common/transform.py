@@ -865,7 +865,7 @@ def trim(*args, freq="h", tz="UTC"):
     for i in args:
         df = i
         if not isinstance(df.index, pd.DatetimeIndex):
-            df.index = pd.to_datetime(df.index, infer_datetime_format=True)
+            df.index = pd.to_datetime(df.index)
         if df.index.tz is None:
             df.index = df.index.tz_localize(tz=tz)  # defaults to UTC
         df = df.sort_index()

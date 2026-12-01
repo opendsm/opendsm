@@ -864,6 +864,21 @@ def test_trim_two_dataframes(comstock_hourly):
     assert df1_trimmed.index[-1] == df2_trimmed.index[-1]
 
 
+def test_trim_parses_a_string_index():
+    """trim() parses an index of date strings before aligning the frames."""
+    idx1 = pd.date_range("2024-01-01", periods=48, freq="h").astype(str)
+    idx2 = pd.date_range("2024-01-01 10:00", periods=30, freq="h").astype(str)
+    df1 = pd.DataFrame({"value": np.arange(48.0)}, index=idx1)
+    df2 = pd.DataFrame({"value": np.arange(30.0)}, index=idx2)
+
+    df1_trimmed, df2_trimmed = trim(df1, df2)
+
+    expected = pd.date_range("2024-01-01 10:00", periods=30, freq="h", tz="UTC")
+    pd.testing.assert_index_equal(df1_trimmed.index, expected)
+    pd.testing.assert_index_equal(df2_trimmed.index, expected)
+    assert df1_trimmed["value"].tolist() == list(np.arange(10.0, 40.0))
+
+
 def test_format_temperature_data_for_caltrack(hourly_meter, hourly_temperature):
     temperature_data = hourly_temperature
 
