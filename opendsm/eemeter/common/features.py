@@ -398,7 +398,7 @@ def compute_temperature_features(
             "If you have hourly data explicitly set the frequency"
             " of the dataframe by setting"
             "``meter_data_index.freq ="
-            " pd.tseries.frequencies.to_offset('H')."
+            " pd.tseries.frequencies.to_offset('h')."
         )
 
     if not meter_data_index.tz:
