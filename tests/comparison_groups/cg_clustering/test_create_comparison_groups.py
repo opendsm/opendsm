@@ -12,10 +12,14 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
+import types
+
 import numpy as np
+import pandas as pd
 import pytest
 
 from opendsm.common.clustering import ClusteringError
+from opendsm.comparison_groups.cg_clustering import create_comparison_groups as module
 from opendsm.comparison_groups.cg_clustering.create_comparison_groups import CG_Clustering
 from opendsm.comparison_groups.cg_clustering.settings import CG_Clustering_Settings
 from syrupy_extensions import TolerantJSONSnapshotExtension
@@ -117,3 +121,46 @@ def test_clustering_output_snapshot(cg_clustering_data, seed, snapshot):
     }
 
     assert summary == snapshot.use_extension(_WEIGHTS_EXTENSION)
+
+
+def test_get_labels_leaves_the_configured_settings_unchanged(cg_clustering_data):
+    """get_labels bounds the cluster count for the pool it is given without writing the
+    bounds back into the instance's settings (opendsm#666)."""
+    _, comparison_pool_data = cg_clustering_data
+    clustering = CG_Clustering(CG_Clustering_Settings())
+    algo = clustering.settings.algorithm_selection.value
+    configured = getattr(clustering.settings, algo).n_cluster.model_dump()
+
+    for _ in range(2):
+        clustering.get_labels(comparison_pool_data)
+
+        assert getattr(clustering.settings, algo).n_cluster.model_dump() == configured
+
+
+def test_repeated_calls_search_the_same_cluster_count_range(monkeypatch):
+    """A second call on the same instance and pool hands the clustering the same bounds on
+    the cluster count as the first, not bounds narrowed by the first (opendsm#666).
+
+    The pool is large enough that the bounds computed for it differ from the configured
+    ones on every call. The clustering itself is replaced so that only the bounds it is
+    given are checked."""
+    n_meters = 1500
+    pool = types.SimpleNamespace(
+        ids=np.arange(n_meters),
+        loadshape=pd.DataFrame(np.zeros((n_meters, 24)), index=np.arange(n_meters)),
+    )
+    clustering = CG_Clustering(CG_Clustering_Settings())
+    algo = clustering.settings.algorithm_selection.value
+    bounds_seen = []
+
+    def fake_cluster(loadshape, settings):
+        bounds_seen.append(getattr(settings, algo).n_cluster.model_dump())
+        return np.zeros(len(loadshape), dtype=int)
+
+    monkeypatch.setattr(module, "_cluster", fake_cluster)
+
+    for _ in range(3):
+        clustering.get_labels(pool)
+
+    assert bounds_seen[0] != getattr(clustering.settings, algo).n_cluster.model_dump()
+    assert bounds_seen[1:] == bounds_seen[:1] * 2
