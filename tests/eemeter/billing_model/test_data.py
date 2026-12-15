@@ -486,3 +486,24 @@ def test_dst_handling():
     df = DataFrame({"observed": [1] * 3, "temperature": [50] * 3}, index=idx)
     baseline = BillingBaselineData(df, is_electricity_data=True)
     assert (baseline.df.index.hour == 1).all()
+
+
+def test_read_starts_has_one_start_per_read():
+    """``read_starts`` holds one start per read, equal-usage neighbours and off-cycle reads
+    included, and is empty without observed data."""
+    tz = "America/Chicago"
+    idx = DatetimeIndex(
+        [
+            Timestamp(day, tz=tz)
+            for day in ["2020-01-01", "2020-01-31", "2020-03-01", "2020-03-11", "2020-04-10"]
+        ]
+    )
+    df = DataFrame(
+        {"observed": [30.0, 30.0, 10.0, 30.0, np.nan], "temperature": [50.0] * 5}, index=idx
+    )
+
+    data = BillingReportingData(df, is_electricity_data=True)
+    no_observed = BillingReportingData(df.drop(columns="observed"), is_electricity_data=True)
+
+    pd.testing.assert_index_equal(data.read_starts, idx[:-1].as_unit("ns"), check_names=False)
+    assert len(no_observed.read_starts) == 0

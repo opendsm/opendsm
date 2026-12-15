@@ -75,6 +75,8 @@ class _BillingData(_DailyData):
         meter_series_full = df["observed"]
         meter_series = meter_series_full.dropna()
         if meter_series.empty:
+            self._read_starts = pd.DatetimeIndex([], tz=df.index.tz)
+
             return meter_series_full.resample("D").first().to_frame()
 
         start_date = meter_series_full.index.min()
@@ -114,6 +116,8 @@ class _BillingData(_DailyData):
         meter_value_df = clean_billing_daily_data(
             meter_series.to_frame("value"), data_frequency, self.disqualification
         )
+        # the last row only marks where the final read ends
+        self._read_starts = meter_value_df.index[:-1]
 
         # Spread billing data to daily
         meter_value_df = as_freq(meter_value_df["value"], "D").to_frame("value")
@@ -137,6 +141,13 @@ class _BillingData(_DailyData):
             )
 
         return meter_value_df
+
+    @property
+    def read_starts(self) -> pd.DatetimeIndex:
+        """Start datetimes of the reads the daily rows are spread from, in order.
+        An off-cycle read keeps its start with NaN usage. Non-billing input gives
+        calendar month starts. Empty without observed data."""
+        return self._read_starts
 
     def _compute_temperature_features(
         self, df: pd.DataFrame, meter_index: pd.DatetimeIndex
