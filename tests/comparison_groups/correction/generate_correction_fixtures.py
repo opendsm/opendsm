@@ -60,7 +60,7 @@ def _loadshape_data(df_baseline, meter_ids):
         time_period=_const.TimePeriod.HOUR,
     )
     time_series = df_baseline.loc[meter_ids].reset_index()[["id", "datetime", "observed"]]
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     return data
 

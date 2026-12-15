@@ -186,9 +186,37 @@ class CGCorrectionSettings(BaseSettings):
         lt=1.0,
         description="significance level for uncertainty calculations"
     )
-    
 
-if __name__ == "__main__":
-    s = CGCorrectionSettings()
+    min_reporting_coverage: float = pydantic.Field(
+        default=0.9,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "minimum fraction of the treatment meter's reporting span a meter must "
+            "cover with finite observed and temperature; a comparison-group member "
+            "below it is left out of the correction and a treatment meter below it "
+            "raises MeterCorrectionError, each recorded in the ledger."
+        )
+    )
 
-    print(s.model_dump_json())
+    min_interval_coverage: float = pydantic.Field(
+        default=0.9,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "minimum fraction of each interval (a treatment row's span: an hour, a "
+            "day or a billing read) that a meter's present rows must cover for its "
+            "total over that interval to count."
+        )
+    )
+
+    min_cg_meters: int = pydantic.Field(
+        default=5,
+        ge=3,
+        description=(
+            "fewest comparison-group meters a correction needs, counting meters "
+            "with at least one interval whose totals and uncertainties are finite. "
+            "The value is a judgement, not derived; its floor of 3 is the fewest "
+            "finite meters a cluster can have without being dropped."
+        )
+    )

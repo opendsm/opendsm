@@ -22,6 +22,7 @@ from opendsm.comparison_groups.correction.settings import (
 )
 
 
+
 def test_correction_cap_defaults_are_valid():
     cap = CorrectionCapSettings()
 
@@ -88,3 +89,26 @@ def test_weight_cap_min_magnitude_accepts_zero():
     settings = CGCorrectionSettings(weight_cap_min_magnitude=0.0)
 
     assert settings.weight_cap_min_magnitude == 0.0
+
+
+@pytest.mark.parametrize("min_interval_coverage", [0.0, 1.1])
+def test_min_interval_coverage_out_of_range_rejected(min_interval_coverage):
+    with pytest.raises(ValueError):
+        CGCorrectionSettings(min_interval_coverage=min_interval_coverage)
+
+
+def test_min_interval_coverage_accepts_upper_bound():
+    settings = CGCorrectionSettings(min_interval_coverage=1.0)
+
+    assert settings.min_interval_coverage == 1.0
+
+
+def test_min_cg_meters_below_three_rejected():
+    with pytest.raises(ValueError):
+        CGCorrectionSettings(min_cg_meters=2)
+
+
+def test_min_cg_meters_accepts_three():
+    settings = CGCorrectionSettings(min_cg_meters=3)
+
+    assert settings.min_cg_meters == 3
