@@ -20,6 +20,7 @@ import pytest
 
 from opendsm.comparison_groups.common import Data, Data_Settings
 from opendsm.comparison_groups.common import const as _const
+from .pinned_variants import ComStockData, build_variant, load_models_fixture
 
 
 
@@ -36,6 +37,37 @@ def _hour_loadshape_data(df_baseline, meter_ids):
     data = Data.from_time_series(time_series, settings=settings)
 
     return data
+
+
+@pytest.fixture(scope="session")
+def comstock(_comstock_daily_all, _comstock_monthly_all, _comstock_hourly_all):
+    return ComStockData(_comstock_daily_all, _comstock_monthly_all, _comstock_hourly_all)
+
+
+@pytest.fixture(scope="session")
+def pinned_models_and_selections():
+    return load_models_fixture()
+
+
+@pytest.fixture(scope="session")
+def serialized_models(pinned_models_and_selections):
+    return pinned_models_and_selections["models"]
+
+
+@pytest.fixture(scope="session")
+def pinned_variant(comstock, pinned_models_and_selections):
+    """``pinned_variant(name)`` returns the variant's dict of ``treatment``, ``pool`` and
+    ``selection``, built once per session; tests must not mutate it."""
+    cache = {}
+    populations = {}
+
+    def build(name):
+        if name not in cache:
+            cache[name] = build_variant(name, comstock, pinned_models_and_selections, populations)
+
+        return cache[name]
+
+    return build
 
 
 @pytest.fixture(scope="session")
@@ -125,6 +157,25 @@ def cg_pool_of(_comstock_hourly_all):
         return pool
 
     return _pool
+
+
+@pytest.fixture
+def patch_predicted(monkeypatch):
+    """Patch a model's ``predict`` for the test: ``patch_predicted(model, edit)``
+    makes it return its output with ``edit`` applied to the ``predicted`` column."""
+
+    def patch(model, edit):
+        predict = model.predict
+
+        def patched(*args, **kwargs):
+            output = predict(*args, **kwargs).copy()
+            output["predicted"] = edit(output["predicted"])
+
+            return output
+
+        monkeypatch.setattr(model, "predict", patched)
+
+    return patch
 
 
 @pytest.fixture

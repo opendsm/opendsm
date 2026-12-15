@@ -11,3 +11,19 @@
 #  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
+
+"""Avoided energy of a corrected treatment meter."""
+
+from opendsm.comparison_groups.savings.savings import (
+    SavingsAggregation,
+    SavingsResult,
+    compute_savings,
+)
+
+
+
+__all__ = [
+    "SavingsAggregation",
+    "SavingsResult",
+    "compute_savings",
+]
