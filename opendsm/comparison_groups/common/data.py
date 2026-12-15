@@ -17,14 +17,34 @@ from typing import Optional
 
 from opendsm.comparison_groups.common.data_settings import Data_Settings
 from opendsm.comparison_groups.common import const as _const
+from opendsm.comparison_groups.common.ledger import (
+    append,
+    empty_ledger,
+    excluded_meter_ids,
+    merge,
+)
 import pandas as pd
 import numpy as np
 
 
 
+_STAGE = "loadshape"
+_ORIGIN = "data_validation"
+
 _BELOW_MINIMUM_REASON = "fewer loadshape times present than min_data_pct_required"
 _INCOMPLETE_REASON = "missing loadshape times with interpolate_missing off"
 _NULL_READINGS_REASON = "only null readings in a loadshape time"
+_NO_READINGS_REASON = "no readings in any loadshape time"
+_COARSE_INTERVAL_REASON = "Minimum time interval is more than the specified TimePeriod"
+_MISSING_MONTHS_REASON = "fewer than 12 months in the time series"
+_EMPTY_SEASON_REASON = "a season block has no readings"
+_NULL_FEATURES_REASON = "null values in features_df"
+_NO_FEATURES_REASON = "no row in features_df"
+_FILLED_REASON = "missing loadshape times filled"
+
+
+class NoMetersRemainError(ValueError):
+    """No meter of a loadshape set remains after the checks that exclude meters."""
 
 
 def is_datetime(x: pd.Series) -> bool:
@@ -119,66 +139,200 @@ def _aggregate_cells(
 
 
 class Data:
-    def __init__(self, 
-        loadshape_df: Optional[pd.DataFrame] = None, 
-        time_series_df: Optional[pd.DataFrame] = None, 
-        features_df: Optional[pd.DataFrame] = None, 
-        settings: Optional[Data_Settings] = None
-    ):
+    """A loadshape set: per-meter loadshapes, features or both, with the ledger of the
+    checks that built it.
+
+    Build one with ``Data.from_time_series``, ``Data.from_loadshape`` or ``Data.concat``.
+    Every check runs on every meter and records one ledger row per finding, so a meter
+    failing several checks has a row for each; only the meters with an ``excluded`` row are
+    left out of ``loadshape`` and ``features``.
+    """
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError(
+            "Build Data with Data.from_time_series, Data.from_loadshape or Data.concat."
+        )
+
+
+    @classmethod
+    def _empty(cls, settings: Data_Settings) -> "Data":
+        data = cls.__new__(cls)
+        data._settings = settings
+        data._loadshape = None
+        data._features = None
+        data._ledger = empty_ledger()
+
+        return data
+
+
+    @classmethod
+    def from_time_series(
+        cls,
+        time_series_df: pd.DataFrame,
+        settings: Optional[Data_Settings] = None,
+        features_df: Optional[pd.DataFrame] = None,
+    ) -> "Data":
+        """Build the loadshapes of many meters from their time series.
+
+        Each meter's readings are aggregated (``settings.agg_type``) into the loadshape times
+        of ``settings.time_period``. Of two readings of one meter at one datetime, the one
+        with the smallest absolute value is kept. A naive datetime lands in the time of its
+        wall-clock reading. A tz-aware datetime is converted to UTC first, so it lands in
+        the time of its UTC reading. A daylight-saving fall-back hour repeats in naive local
+        time, and only one of its two readings is kept.
+
+        Args:
+            time_series_df: Long frame, one row per meter and datetime, with columns ``id``,
+                ``datetime`` (a datetime dtype) and the ``settings.loadshape_type`` column; the
+                ``error`` loadshape type takes ``error`` or, without it, ``observed`` and
+                ``modeled``.
+            settings: Loadshape settings with ``time_period`` set; ``Data_Settings()`` when
+                None.
+            features_df: Optional features, columns ``[id, {feature_1}, ...]``; when given,
+                a meter without a row is excluded.
+
+        Returns:
+            The loadshape set, ``loadshape`` indexed by id with one column per time, 1 to
+            ``settings.n_times``.
+
+        Raises:
+            ValueError: A required column is missing, ``datetime`` is not a datetime dtype,
+                or no meter remains after the checks.
+        """
         if settings is None:
-            if loadshape_df is None:
-                settings = Data_Settings()
-            else: # if loadshape is provided, then apply appropriate settings
-                settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
+            settings = Data_Settings()
 
-        self._settings = settings
+        data = cls._empty(settings)
+        loadshape = data._convert_timeseries_to_loadshape(time_series_df)
+        data._set_data(loadshape, features_df)
 
-        self._loadshape = None
-        self._features = None
-
-        # TODO: let's make id the index for the excluded ids dataframe
-        self._excluded_ids = pd.DataFrame(columns=["id", "reason"])
-
-        # basic error checking
-        if loadshape_df is None and time_series_df is None and features_df is None:
-            raise ValueError(
-                "A loadshape, time series, or features dataframe must be provided."
-            )
-
-        elif loadshape_df is not None and time_series_df is not None:
-            raise ValueError(
-                "Both loadshape dataframe and time series dataframe are provided. Please provide only one."
-            )
-
-        if self._settings.time_period is not None and (loadshape_df is not None or time_series_df is None):
-            # Time period should only be set if a time series dataframe is provided
-            raise ValueError(
-                "Time period is set, but no time series dataframe is provided. Please provide a time series dataframe."
-            )
-
-        # set the data
-        self._set_data(loadshape_df, time_series_df, features_df)
+        return data
 
 
-    def extend(self, other):
+    @classmethod
+    def from_loadshape(
+        cls,
+        loadshape_df: Optional[pd.DataFrame],
+        settings: Optional[Data_Settings] = None,
+        features_df: Optional[pd.DataFrame] = None,
+    ) -> "Data":
+        """Build from loadshapes the caller computed, or from features alone.
+
+        Times are integer labels starting at 1, or at the smallest time when that is 0 or
+        below; every time up to the largest is a loadshape time.
+
+        Args:
+            loadshape_df: Long frame with columns ``[id, time, loadshape]`` or wide frame
+                with ``id`` and one column per time; None for features alone.
+            settings: Settings with ``agg_type``, ``loadshape_type`` and ``time_period``
+                None; those three None when settings is None.
+            features_df: Optional features, columns ``[id, {feature_1}, ...]``; when given
+                with loadshapes, a loadshape meter without a row is excluded.
+
+        Raises:
+            ValueError: Neither frame is given, ``settings.time_period`` is set, a required
+                column or time label is missing, or no meter remains after the checks.
         """
-            Extend the current Data instance with the Data instance(s) in other by concatenating the features and loadshape dataframes.
-        """
-        if not isinstance(other, list):
-            other = [other]
+        if settings is None:
+            settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
 
-        for data_instance in other:
-            # TODO : What happens if the same id exists in multiple dataframes? Average them out?
-            if isinstance(data_instance, Data):
-                if self._settings.time_period != data_instance.settings.time_period:
-                    raise ValueError("Time period setting must be the same for all Data instances.")
-                if self._features is not None and data_instance.features is not None:
-                    self._features = pd.concat([self._features, data_instance.features])
-                if self._loadshape is not None and data_instance.loadshape is not None:
-                    self._loadshape = pd.concat([self._loadshape, data_instance.loadshape])
-            else:
-                raise TypeError("All elements in other must be instances of Data")
-            
+        if loadshape_df is None and features_df is None:
+            raise ValueError("A loadshape or features dataframe must be provided.")
+
+        if settings.time_period is not None:
+            raise ValueError(
+                "Time period is set, but no time series dataframe is provided. Build from a "
+                "time series with Data.from_time_series."
+            )
+
+        data = cls._empty(settings)
+        loadshape = None
+        if loadshape_df is not None:
+            loadshape = data._validate_format_loadshape(loadshape_df)
+
+        data._set_data(loadshape, features_df)
+
+        return data
+
+
+    @classmethod
+    def concat(cls, parts: list["Data"]) -> "Data":
+        """Join loadshape sets built with equal settings into a new one.
+
+        Loadshapes, features and ledgers are joined and the loadshape checks run once over
+        the joined loadshapes, so the ledger can gain rows. A meter id in more than one part
+        is refused, counting ids that only a part's ledger holds.
+
+        Args:
+            parts: Loadshape sets, ids compared as strings.
+
+        Raises:
+            ValueError: ``parts`` is empty, a setting differs between parts, the parts that have
+                features differ in their columns, a meter id is in more than one part, or no
+                meter remains after the checks.
+        """
+        if not parts:
+            raise ValueError("Data.concat needs at least one part.")
+
+        settings = parts[0]._settings
+        reference = settings.model_dump()
+        seen = set()
+        repeated = set()
+
+        for part in parts:
+            dump = part._settings.model_dump()
+            differing = sorted(name for name, value in reference.items() if dump[name] != value)
+            if differing:
+                raise ValueError(f"Data parts differ in settings {differing}.")
+
+            frames = [frame for frame in (part._loadshape, part._features) if frame is not None]
+            part_ids = set(part._ledger["id"]).union(*(frame.index.astype(str) for frame in frames))
+            repeated |= seen & part_ids
+            seen |= part_ids
+
+        if repeated:
+            raise ValueError(f"Meter ids in more than one Data part: {sorted(repeated)}")
+
+        loadshapes = [part._loadshape for part in parts if part._loadshape is not None]
+        features = [part._features for part in parts if part._features is not None]
+
+        # a column one part lacks would join as NaN and exclude every meter of that part
+        columns = [set(frame.columns) for frame in features]
+        if columns and set.union(*columns) != set.intersection(*columns):
+            partial = sorted(set.union(*columns) - set.intersection(*columns))
+            raise ValueError(f"Data parts differ in feature columns {partial}.")
+
+        data = cls._empty(settings)
+        data._ledger = merge(*(part._ledger for part in parts))
+
+        loadshape = None
+        if loadshapes:
+            loadshape = data._time_matrix(pd.concat(loadshapes))
+
+        features_df = None
+        if features:
+            features_df = pd.concat(features)
+
+        data._set_data(loadshape, features_df)
+
+        return data
+
+
+    def _without_meters(self, ids) -> "Data":
+        """A copy without the meters in ids (compared as strings). The ledger keeps every
+        row, removed meters' included; no check reruns and no row is added."""
+        removed = [str(meter_id) for meter_id in ids]
+        data = type(self)._empty(self._settings)
+        data._ledger = self._ledger.copy()
+
+        if self._loadshape is not None:
+            data._loadshape = self._loadshape[~self._loadshape.index.astype(str).isin(removed)]
+
+        if self._features is not None:
+            data._features = self._features[~self._features.index.astype(str).isin(removed)]
+
+        return data
+
 
     def _add_index_columns_from_datetime(self, df: pd.DataFrame) -> pd.DataFrame:
         # Add hour column
@@ -213,34 +367,74 @@ class Data:
         return df
 
 
-    def _record_exclusions(self, ids, reason: str) -> None:
-        """Append one `{id, reason}` ledger row per distinct id in `ids`, in first-seen order."""
-        ids = pd.unique(np.asarray(ids))
-        if ids.size == 0:
-            return
-
-        rows = pd.DataFrame({"id": ids, "reason": reason})
-        self._excluded_ids = pd.concat([self._excluded_ids, rows], ignore_index=True)
-
-
-    def _record_below_minimum(self, present_times_per_id: pd.Series, n_times: int) -> None:
-        """Record the ids with fewer than `min_data_pct_required * n_times` present times."""
-        min_times = self._settings.min_data_pct_required * n_times
-        below = present_times_per_id.index[present_times_per_id < min_times]
-        self._record_exclusions(below, _BELOW_MINIMUM_REASON)
+    def _record(self, ids, reason: str, *, severity: str, excluded: bool, detail: str = "") -> None:
+        """Append one loadshape-stage ledger row per distinct id in `ids`, in first-seen order."""
+        self._ledger = append(
+            self._ledger,
+            pd.unique(np.asarray(ids)),
+            _STAGE,
+            _ORIGIN,
+            reason,
+            severity=severity,
+            excluded=excluded,
+            detail=detail,
+        )
 
 
-    def _record_incomplete(self, present_times_per_id: pd.Series, n_times: int) -> None:
-        """Record the ids missing any of the n_times times that are not already on the ledger."""
-        incomplete = present_times_per_id.index[present_times_per_id < n_times]
-        incomplete = incomplete[~incomplete.isin(self._excluded_ids["id"])]
-        self._record_exclusions(incomplete, _INCOMPLETE_REASON)
+    def _check_loadshape(self, loadshape: pd.DataFrame) -> None:
+        """Record each meter of an id-indexed meters x times frame with fewer times present
+        than `min_data_pct_required`; with interpolation off, each missing a time; with it
+        on, each with a season block of no readings, which the fill would leave NaN."""
+        ids = loadshape.index
+        missing = loadshape.isna().to_numpy()
+        n_times = missing.shape[1]
+        present = n_times - missing.sum(axis=1)
+
+        below = present < self._settings.min_data_pct_required * n_times
+        self._record(ids[below], _BELOW_MINIMUM_REASON, severity="disqualified", excluded=True)
+
+        if not self._settings.interpolate_missing:
+            incomplete = present < n_times
+            self._record(
+                ids[incomplete], _INCOMPLETE_REASON, severity="disqualified", excluded=True
+            )
+
+        else:
+            n_seasons = dict(self._settings.time_layout).get("season")
+            if n_seasons is not None:
+                blocks = missing.reshape(len(ids), n_seasons, -1)
+                empty_season = blocks.all(axis=2).any(axis=1)
+                self._record(
+                    ids[empty_season], _EMPTY_SEASON_REASON, severity="disqualified", excluded=True
+                )
+
+
+    def _fill(self, loadshape: pd.DataFrame) -> pd.DataFrame:
+        """Fill the missing times of an id-indexed meters x times frame with `fill_missing`,
+        recording one advisory row per filled meter with its filled-time count."""
+        n_filled = loadshape.isna().sum(axis=1)
+        n_filled = n_filled[n_filled > 0]
+        for count, group in n_filled.groupby(n_filled):
+            self._record(
+                group.index,
+                _FILLED_REASON,
+                severity="advisory",
+                excluded=False,
+                detail=f"{count} of {loadshape.shape[1]} loadshape times filled",
+            )
+
+        filled = pd.DataFrame(
+            fill_missing(loadshape.to_numpy(), self._settings.time_layout),
+            index=loadshape.index,
+            columns=loadshape.columns,
+        )
+
+        return filled
 
 
     def _time_matrix(self, matrix: pd.DataFrame) -> pd.DataFrame:
-        """Reindex an id-indexed matrix's integer time columns to a contiguous range, exclude
-        and record the meters short of times, and fill the rest with `fill_missing` when
-        interpolating.
+        """Reindex an id-indexed matrix's time columns to a contiguous range of integer
+        times, with float values, sorted by id.
 
         Columns must be integer-valued time labels. Times start at 1, or at the smallest column
         when that is below 1 (0-based hour of week is common), so a first time every meter lacks
@@ -260,21 +454,6 @@ class Data:
             .sort_index()
             .astype(float)
         )
-        n_times = len(times)
-
-        present_times_per_id = matrix.notna().sum(axis=1)
-        self._record_below_minimum(present_times_per_id, n_times)
-        if not self._settings.interpolate_missing:
-            self._record_incomplete(present_times_per_id, n_times)
-
-        matrix = matrix[~matrix.index.isin(self._excluded_ids["id"])]
-
-        if self._settings.interpolate_missing:
-            matrix = pd.DataFrame(
-                fill_missing(matrix.to_numpy(), self._settings.time_layout),
-                index=matrix.index,
-                columns=matrix.columns,
-            )
 
         return matrix
 
@@ -300,14 +479,10 @@ class Data:
             if "loadshape" in missing_columns and "time" in missing_columns and "id" not in missing_columns:
                 # Handle loadshapes in unstacked version
                 return self._validate_unstacked_loadshape(df)
-            
-            else:  
+
+            else:
                 raise ValueError(f"Missing columns in loadshape_df: {missing_columns}")
 
-        # Check if all values are present in the columns as required
-        # Else update the values via interpolation if missing, also ignore duplicates if present
-
-        # loadshape df has the "time" column, whereas timeseries df has the "datetime" column
         subset_columns = expected_columns[:-1]
 
         df = _keep_smallest_abs(df, "loadshape", subset_columns)
@@ -327,9 +502,11 @@ class Data:
         if "id" not in df.columns:
             raise ValueError(f"Missing columns in features_df: 'id'")
 
-        # get a list of any rows with missing values
-        self._record_exclusions(
-            df[df.isnull().any(axis=1)]["id"].values, "null values in features_df"
+        self._record(
+            df[df.isnull().any(axis=1)]["id"].values,
+            _NULL_FEATURES_REASON,
+            severity="infeasible",
+            excluded=True,
         )
 
         # remove any rows with missing values
@@ -337,8 +514,6 @@ class Data:
 
         df = df.drop_duplicates(keep="first")
 
-        # drop any ids that are in excluded_ids from loadshape (or init)
-        df = df[~df["id"].isin(self._excluded_ids["id"])]
         df = (
             df.reset_index()
             .set_index("id")
@@ -354,12 +529,18 @@ class Data:
     def _convert_timeseries_to_loadshape(
         self, time_series_df: pd.DataFrame
     ) -> pd.DataFrame:
-        """
-        Arguments:
-            Time series dataframe with columns = [id, datetime, observed, observed_error, modeled, modeled_error
+        """Aggregate a time series into an id-indexed meters x times frame, recording the
+        checks that need the readings: a data interval coarser than the time period, fewer
+        than 12 months (``MONTH``, and ``HOURLY_MONTH`` when interpolating), no readings in
+        any time and, with interpolation off, a time with only null readings.
 
-        Returns :
-            Loadshape dataframe with columns = [id, time, loadshape]
+        Args:
+            time_series_df: Columns ``id``, ``datetime`` and the ``loadshape_type`` column, as
+                in ``from_time_series``.
+
+        Returns:
+            Every meter's loadshape, columns 1 to ``n_times``, NaN where a time has no
+            non-null reading.
         """
 
         base_df = time_series_df.copy()  # don't change the original dataframe
@@ -384,7 +565,7 @@ class Data:
 
         # Check that the datetime column is actually of type datetime
         if is_datetime(base_df["datetime"]):
-            base_df["datetime"] = pd.to_datetime(base_df["datetime"], utc=True) #TODO: should this be utc=True? should this be applied to all datetime types?
+            base_df["datetime"] = pd.to_datetime(base_df["datetime"], utc=True)
         else:
             raise ValueError("The 'datetime' column must be of datetime type")
 
@@ -402,32 +583,32 @@ class Data:
 
         base_df = self._add_index_columns_from_datetime(base_df) # Add month / day_of_week / hour / etc columns
 
-        # Check that each id's finest data interval is within the requested time period's maximum, otherwise we cannot aggregate
-        # get minimum time interval per id
-        base_df["time_diff"] = base_df.groupby("id")["datetime"].diff()
-        min_time_diff_per_id = base_df.groupby("id")["time_diff"].min() / np.timedelta64(1, 'm')
+        # Readings that land in a time column: known id and datetime
+        has_time = (meter >= 0) & base_df["datetime"].notna().to_numpy()
+        time_period = self._settings.time_period
+        interpolate = self._settings.interpolate_missing
 
-        # Get the ids whose finest data interval exceeds that maximum
-        if self._settings.time_period != 'month':
-            invalid_ids = min_time_diff_per_id[
-                min_time_diff_per_id > _const.max_data_interval_minutes_per_time_period[self._settings.time_period]
-            ].index.tolist()
+        if time_period != _const.TimePeriod.MONTH:
+            # A meter whose finest data interval exceeds the time period's maximum cannot fill
+            # its times
+            base_df["time_diff"] = base_df.groupby("id")["datetime"].diff()
+            min_time_diff_per_id = base_df.groupby("id")["time_diff"].min() / np.timedelta64(1, 'm')
+            max_interval = _const.max_data_interval_minutes_per_time_period[time_period]
+            coarse = min_time_diff_per_id.index[min_time_diff_per_id > max_interval]
+            self._record(coarse, _COARSE_INTERVAL_REASON, severity="infeasible", excluded=True)
 
-        else:
-            # Check that every ID has 12 months available.
-            unique_month_counts_per_id = base_df.groupby('id')['month'].nunique()
-            invalid_ids = unique_month_counts_per_id[unique_month_counts_per_id < 12].index.tolist()
-
-        self._record_exclusions(
-            invalid_ids, "Minimum time interval is more than the specified TimePeriod"
-        )
-
-        # Readings that land in a time column: known id and datetime, id not invalid
-        has_time = (
-            (meter >= 0)
-            & base_df["datetime"].notna().to_numpy()
-            & ~base_df["id"].isin(invalid_ids).to_numpy()
-        )
+        if time_period == _const.TimePeriod.MONTH or (
+            time_period == _const.TimePeriod.HOURLY_MONTH and interpolate
+        ):
+            # A month counts only where a reading has a value, so interpolation never fills a
+            # month the meter has no readings in
+            counted = has_time & base_df[df_type].notna().to_numpy()
+            month = pd.Series(base_df["month"].to_numpy()[counted])
+            n_months = month.groupby(meter[counted]).nunique()
+            n_months = n_months.reindex(range(len(ids)), fill_value=0).to_numpy()
+            self._record(
+                ids[n_months < 12], _MISSING_MONTHS_REASON, severity="disqualified", excluded=True
+            )
 
         # Key each reading to its cell: meter ordinal, then a mixed-radix time index over the
         # grouping columns in time_layout order
@@ -445,167 +626,90 @@ class Data:
             key[observed], values[observed], n_meters * n_times, self._settings.agg_type
         ).reshape(n_meters, n_times)
 
-        has_readings = readings.sum(axis=1) > 0
-        no_readings = ids[~has_readings]
-        self._record_exclusions(
-            no_readings[~no_readings.isin(self._excluded_ids["id"])],
-            "no readings in any loadshape time",
-        )
-        ids = pd.Index(ids[has_readings], name="id")
-        readings = readings[has_readings]
-        loadshape = loadshape[has_readings]
-        present_times_per_id = pd.Series((~np.isnan(loadshape)).sum(axis=1), index=ids)
-        self._record_below_minimum(present_times_per_id, n_times)
+        no_readings = readings.sum(axis=1) == 0
+        self._record(ids[no_readings], _NO_READINGS_REASON, severity="infeasible", excluded=True)
 
-        if not self._settings.interpolate_missing:
-            # A time whose readings are all null takes precedence over the incomplete reason
+        if not interpolate:
             null_rows, _ = np.nonzero((readings > 0) & np.isnan(loadshape))
             null_ids = ids[np.unique(null_rows)]
-            self._record_exclusions(
-                null_ids[~null_ids.isin(self._excluded_ids["id"])], _NULL_READINGS_REASON
-            )
-            self._record_incomplete(present_times_per_id, n_times)
+            self._record(null_ids, _NULL_READINGS_REASON, severity="infeasible", excluded=True)
 
-        kept = ~ids.isin(self._excluded_ids["id"])
-        ids = ids[kept]
-        loadshape = loadshape[kept]
-        if self._settings.interpolate_missing:
-            loadshape = fill_missing(loadshape, self._settings.time_layout)
-
-            # The fill leaves a season block with no readings NaN, which the minimum-data
-            # rule above does not always catch
-            empty_block = np.isnan(loadshape).any(axis=1)
-            self._record_exclusions(ids[empty_block], "a season block has no readings")
-            ids = ids[~empty_block]
-            loadshape = loadshape[~empty_block]
-
-        loadshape_df = pd.DataFrame(loadshape, index=ids, columns=range(1, n_times + 1))
+        loadshape_df = pd.DataFrame(
+            loadshape, index=pd.Index(ids, name="id"), columns=range(1, n_times + 1)
+        )
 
         return loadshape_df
 
 
-    def _trim_data(self) -> None:
-        """
-        Trim the loadshape and features dataframes to the maximum size allowed by the settings.
-        """
-
-        max_size = self._settings.max_pool_size
-
-        ids = self.ids
-        excluded_ids = []
-        if len(ids) > max_size:
-            # randomly select ids to remove
-            rng = np.random.RandomState(self._settings.seed)
-            excluded_ids = rng.choice(ids, len(ids) - max_size, replace=False)
-            self._record_exclusions(excluded_ids, "randomly selected to reduce pool size")
-
-        if (self._loadshape is not None) and (len(excluded_ids) > 0):
-            self._loadshape = self._loadshape[
-                ~self._loadshape.index.isin(self._excluded_ids["id"])
-            ]
-
-        if (self._features is not None) and (len(excluded_ids) > 0):
-            self._features = self._features[
-                ~self._features.index.isin(self._excluded_ids["id"])
-            ]
-
-
     def _set_data(
-        self, loadshape_df=None, time_series_df=None, features_df=None
+        self, loadshape: Optional[pd.DataFrame], features_df: Optional[pd.DataFrame]
     ) -> None:
-        """
-            Loadshape, timeseries and features dataframes are input. The loadshape and features dataframes are validated and formatted.
-            The timeseries dataframe is converted to a loadshape dataframe and then validated and formatted.
-
-            Time period is only set if a timeseries dataframe is provided. If a loadshape dataframe is provided, 
-            the aggregation type, loadshape type and time period all must be set to None.
-
-            Either loadshape or timeseries data is allowed, but not both. Atleast one of them must be provided as well.
-            Features is independent of the loadshape and timeseries dataframes.
-
-            Loadshape / timeseries only input => Clustering / IMM
-            Features only input => Stratified Sampling
-
-            Note the loadshape and features dataframe can only be set once per class.
+        """Run the loadshape and features checks, record each loadshape meter without a
+        features row when features are given, keep the meters no ledger row excludes, fill
+        their missing times when interpolating and set the frames.
 
         Args:
-            Loadshape_df: columns = [id, time, loadshape]
+            loadshape: Id-indexed meters x times loadshape frame, NaN where a time is missing,
+                or None.
+            features_df: Features, columns ``[id, {feature_1}, ...]``, or None.
 
-            Time_series_df: columns = [id, datetime, observed, observed_error, modeled, modeled_error]
-
-            Features_df: columns = [id, {feature_1}, {feature_2}, ...]
-
-        Output:
-            loadshape: index = id, columns = time, values = loadshape
-
-            features: index = id, columns = [{feature_1}, {feature_2}, ...]
-
-
+        Raises:
+            ValueError: No meter remains in the loadshape or, without a loadshape, in the
+                features.
         """
+        if loadshape is not None:
+            self._check_loadshape(loadshape)
 
-        if loadshape_df is not None:
-            if self._loadshape is not None :
-                raise ValueError("Loadshape Data has already been set.")
-            elif self._settings.loadshape_type is not None:
-                raise ValueError("Loadshape Type cannot be set for a loadshape dataframe.")
-
-            loadshape_df = self._validate_format_loadshape(loadshape_df)
-
-        elif time_series_df is not None:
-            if self._loadshape is not None:
-                raise ValueError("Loadshape Data has already been set.")
-
-            loadshape_df = self._convert_timeseries_to_loadshape(time_series_df)
-
+        features = None
         if features_df is not None:
-            if self._features is not None:
-                raise ValueError("Features Data has already been set.")
-            features_df = self._validate_format_features(features_df)
+            features = self._validate_format_features(features_df)
 
-        if loadshape_df is not None:
-            # drop any ids that are in the excluded_ids list
-            loadshape_df = loadshape_df[
-                ~loadshape_df.index.isin(self._excluded_ids["id"])
-            ]
+        if loadshape is not None and features is not None:
+            # A null row is dropped from features but has its own ledger row
+            null_rows = self._ledger[self._ledger["reason"] == _NULL_FEATURES_REASON]
+            with_row = set(features.index.astype(str)).union(null_rows["id"])
+            without_row = loadshape.index[~loadshape.index.astype(str).isin(with_row)]
+            self._record(without_row, _NO_FEATURES_REASON, severity="infeasible", excluded=True)
 
-            if loadshape_df.empty:
+        excluded = excluded_meter_ids(self._ledger)
+
+        if loadshape is not None:
+            loadshape = loadshape[~loadshape.index.astype(str).isin(excluded)]
+            if loadshape.empty:
                 raise self._no_meters_error("loadshape")
 
-        # Empty or absent dataframes become None, not an empty dataframe
-        if features_df is not None and not features_df.empty:
-            self._features = features_df
-        else:
-            self._features = None
+            if self._settings.interpolate_missing:
+                loadshape = self._fill(loadshape)
 
-        if loadshape_df is not None:
-            self._loadshape = loadshape_df
-        else:
-            self._loadshape = None
+            self._loadshape = loadshape
+
+        if features is not None:
+            features = features[~features.index.astype(str).isin(excluded)]
+            if not features.empty:
+                self._features = features
 
         if self._loadshape is None and self._features is None:
             raise self._no_meters_error("features")
 
-        # filter pool to max size
-        self._trim_data()
 
-        return self
+    def _no_meters_error(self, frame: str) -> NoMetersRemainError:
+        reasons = "; ".join(pd.unique(self._ledger.loc[self._ledger["excluded"], "reason"]))
 
-    def _no_meters_error(self, frame: str) -> ValueError:
-        reasons = "; ".join(self._excluded_ids["reason"].unique())
-
-        return ValueError(f"No meters remain in the {frame}. Exclusion reasons: {reasons}")
+        return NoMetersRemainError(
+            f"No meters remain in the {frame}. Exclusion reasons: {reasons}"
+        )
 
     @property
     def settings(self):
         return self._settings.model_copy()
-    
+
     @property
     def loadshape(self):
         if self._loadshape is None:
             return None
         else :
             return self._loadshape.copy()
-    
+
     @property
     def features(self):
         if self._features is None:
@@ -623,8 +727,17 @@ class Data:
             return None
 
     @property
-    def excluded_ids(self):
-        if self._excluded_ids is None:
-            return None
-        else :
-            return self._excluded_ids.copy()
+    def ledger(self) -> pd.DataFrame:
+        """Every row this loadshape set's checks wrote, with the ledger's columns, ordered
+        by id and, within an id, by the order the checks ran."""
+        return merge(self._ledger)
+
+    @property
+    def excluded_ids(self) -> pd.DataFrame:
+        """One row per excluded meter, ordered by id: ``id`` (str) and ``reason``, its
+        excluding rows' reasons joined by ``"; "``."""
+        ledger = self.ledger
+        excluded = ledger[ledger["excluded"]]
+        reasons = excluded.groupby("id", sort=False)["reason"].agg("; ".join)
+
+        return reasons.rename_axis("id").reset_index()

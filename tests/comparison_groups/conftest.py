@@ -33,7 +33,7 @@ def _hour_loadshape_data(df_baseline, meter_ids):
         time_period=_const.TimePeriod.HOUR,
     )
     time_series = df_baseline.loc[meter_ids].reset_index()[["id", "datetime", "observed"]]
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     return data
 
@@ -43,7 +43,9 @@ def model_correction_inputs():
     """Committed single-timestep real-ComStock ``model_correction`` inputs by
     model frequency, loaded once."""
     inputs = {
-        model_frequency: np.load(_CORRECTION_FIXTURE_DIR / f"model_correction_{model_frequency}.npz")
+        model_frequency: np.load(
+            _CORRECTION_FIXTURE_DIR / f"model_correction_{model_frequency}.npz"
+        )
         for model_frequency in ("hourly", "daily", "billing")
     }
 
@@ -87,7 +89,7 @@ def stratified_feature_loadshape_data():
         ]
         loadshape = pd.DataFrame(rows)
         settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
-        data = Data(loadshape_df=loadshape, features_df=features, settings=settings)
+        data = Data.from_loadshape(loadshape, features_df=features, settings=settings)
 
         return data
 

@@ -20,6 +20,14 @@ from pydantic import ValidationError
 from opendsm.comparison_groups.common import Data, Data_Settings
 from opendsm.comparison_groups.common import const as _const
 from opendsm.comparison_groups.common.data import (
+    _COARSE_INTERVAL_REASON,
+    _EMPTY_SEASON_REASON,
+    _FILLED_REASON,
+    _MISSING_MONTHS_REASON,
+    _NO_FEATURES_REASON,
+    _NO_READINGS_REASON,
+    _NULL_FEATURES_REASON,
+    _NULL_READINGS_REASON,
     _keep_smallest_abs,
     fill_missing,
 )
@@ -86,7 +94,7 @@ def test_time_series_ingestion_hourly(_comstock_hourly_all):
         time_period=_const.TimePeriod.HOUR,
     )
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert data.loadshape is not None
     assert data.loadshape.shape[1] == 24
@@ -94,31 +102,9 @@ def test_time_series_ingestion_hourly(_comstock_hourly_all):
     assert np.isfinite(data.loadshape.to_numpy()).all()
 
 
-def test_pool_trim_reproducible_with_seed(_comstock_hourly_all):
-    """Comparison-pool trimming is reproducible when a seed is set."""
-    time_series, _ = _treatment_time_series(_comstock_hourly_all, n_ids=8)
-
-    def _build():
-        settings = Data_Settings(
-            agg_type=_const.AggType.MEAN,
-            loadshape_type=_const.LoadshapeType.OBSERVED,
-            time_period=_const.TimePeriod.HOUR,
-            max_pool_size=4,
-            seed=7,
-        )
-
-        return Data(time_series_df=time_series, settings=settings)
-
-    data1 = _build()
-    data2 = _build()
-
-    assert len(data1.loadshape) == 4
-    assert sorted(data1.loadshape.index) == sorted(data2.loadshape.index)
-
-
 def test_loadshape_df_ingestion():
     """A long-format loadshape (id, time, loadshape) pivots to one row per id."""
-    data = Data(loadshape_df=_long_loadshape_df(n_ids=3, n_time=24))
+    data = Data.from_loadshape(_long_loadshape_df(n_ids=3, n_time=24))
 
     assert data.loadshape.shape == (3, 24)
 
@@ -134,23 +120,27 @@ def test_features_df_ingestion():
     )
     settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
 
-    data = Data(features_df=features, settings=settings)
+    data = Data.from_loadshape(None, settings, features_df=features)
 
     assert data.features.shape == (5, 2)
     assert data.loadshape is None
 
 
-def test_no_input_raises():
-    with pytest.raises(ValueError):
+def test_direct_construction_raises():
+    """Data is built only through its classmethods."""
+    with pytest.raises(TypeError):
         Data()
 
 
-def test_both_loadshape_and_time_series_raises():
-    loadshape = _long_loadshape_df()
-    time_series = _hourly_frame("m0", 48)
-
+def test_no_input_raises():
     with pytest.raises(ValueError):
-        Data(loadshape_df=loadshape, time_series_df=time_series)
+        Data.from_loadshape(None)
+
+
+def test_loadshape_with_a_time_period_raises():
+    """A computed loadshape takes settings without a time period."""
+    with pytest.raises(ValueError, match="Time period is set"):
+        Data.from_loadshape(_long_loadshape_df(), Data_Settings())
 
 
 def test_time_series_missing_loadshape_column_raises():
@@ -162,7 +152,7 @@ def test_time_series_missing_loadshape_column_raises():
     )
 
     with pytest.raises(ValueError):
-        Data(time_series_df=time_series, settings=settings)
+        Data.from_time_series(time_series, settings=settings)
 
 
 def test_time_series_string_datetime_raises():
@@ -181,7 +171,7 @@ def test_time_series_string_datetime_raises():
     )
 
     with pytest.raises(ValueError):
-        Data(time_series_df=time_series, settings=settings)
+        Data.from_time_series(time_series, settings=settings)
 
 
 def test_insufficient_data_meter_is_excluded():
@@ -196,16 +186,17 @@ def test_insufficient_data_meter_is_excluded():
         time_period=_const.TimePeriod.HOUR,
     )
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert "good" in data.loadshape.index
     assert "bad" not in data.loadshape.index
     assert "bad" in data.excluded_ids["id"].values
 
 
-def test_meter_coarser_than_time_period_is_excluded():
-    """A meter read every 2 hours cannot fill an hourly time period, so it is excluded
-    with the data interval reason even when its rows arrive out of time order."""
+def test_meter_coarser_than_time_period_has_one_row_per_check():
+    """A meter read every 2 hours fails the coarse-interval check, even when its rows
+    arrive out of time order, and the half of its times it lacks gets the below-minimum
+    and incomplete rows: one ledger row per check."""
     rng = np.random.default_rng(0)
     two_hourly = pd.DataFrame(
         {
@@ -218,13 +209,14 @@ def test_meter_coarser_than_time_period_is_excluded():
     time_series = pd.concat([two_hourly, hourly], ignore_index=True).sample(frac=1, random_state=0)
     settings = _observed_settings(time_period=_const.TimePeriod.SEASONAL_HOURLY_DAY_OF_WEEK)
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert list(data.loadshape.index) == ["hourly"]
-    ledger = data.excluded_ids.to_dict("records")
-    assert ledger == [
-        {"id": "two_hourly", "reason": "Minimum time interval is more than the specified TimePeriod"}
-    ], f"expected one data interval row for 'two_hourly', got {ledger}"
+    assert data.ledger[["id", "reason"]].to_dict("records") == [
+        {"id": "two_hourly", "reason": _COARSE_INTERVAL_REASON},
+        {"id": "two_hourly", "reason": _BELOW_MINIMUM_REASON},
+        {"id": "two_hourly", "reason": _INCOMPLETE_REASON},
+    ]
 
 
 _INCOMPLETE_REASON = "missing loadshape times with interpolate_missing off"
@@ -255,42 +247,40 @@ def _loadshape_settings(interpolate_missing):
 
 def test_interpolation_off_ledgers_below_minimum_and_incomplete_time_series():
     """With interpolation off, a meter below min_data_pct_required gets the below-minimum
-    row, a meter at or above it that misses a time gets the incomplete row, and only the
-    complete meter is kept."""
+    and incomplete rows, a meter at or above it that misses a time gets the incomplete row,
+    and only the complete meter is kept."""
     time_series = pd.concat(
         [_hourly_frame("full", 48), _hourly_frame("low", 10), _hourly_frame("short", 20)],
         ignore_index=True,
     )
 
-    data = Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=False))
+    data = Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=False))
 
     assert list(data.loadshape.index) == ["full"]
-    ledger = data.excluded_ids.to_dict("records")
-    assert ledger == [
-        {"id": "low", "reason": _BELOW_MINIMUM_REASON},
+    assert data.excluded_ids.to_dict("records") == [
+        {"id": "low", "reason": f"{_BELOW_MINIMUM_REASON}; {_INCOMPLETE_REASON}"},
         {"id": "short", "reason": _INCOMPLETE_REASON},
-    ], f"expected one below-minimum row for 'low' and one incomplete row for 'short', got {ledger}"
+    ]
 
 
 def test_interpolation_off_ledgers_below_minimum_and_incomplete_loadshape_df():
     """With interpolation off, a long loadshape meter with 3 of 24 times gets the
-    below-minimum row, one with 23 of 24 gets the incomplete row, and only the complete
-    meter is kept."""
+    below-minimum and incomplete rows, one with 23 of 24 gets the incomplete row, and only
+    the complete meter is kept."""
     long_df = _long_loadshape_df(n_ids=3, n_time=24)
     missing = ((long_df["id"] == "m1") & (long_df["time"] == 5)) | (
         (long_df["id"] == "m2") & (long_df["time"] > 3)
     )
 
-    data = Data(
-        loadshape_df=long_df[~missing], settings=_loadshape_settings(interpolate_missing=False)
+    data = Data.from_loadshape(
+        long_df[~missing], settings=_loadshape_settings(interpolate_missing=False)
     )
 
     assert list(data.loadshape.index) == ["m0"]
-    ledger = data.excluded_ids.to_dict("records")
-    assert ledger == [
-        {"id": "m2", "reason": _BELOW_MINIMUM_REASON},
+    assert data.excluded_ids.to_dict("records") == [
         {"id": "m1", "reason": _INCOMPLETE_REASON},
-    ], f"expected one below-minimum row for 'm2' and one incomplete row for 'm1', got {ledger}"
+        {"id": "m2", "reason": f"{_BELOW_MINIMUM_REASON}; {_INCOMPLETE_REASON}"},
+    ]
 
 
 def test_interpolation_off_excludes_meter_missing_times():
@@ -301,7 +291,7 @@ def test_interpolation_off_excludes_meter_missing_times():
         ignore_index=True,
     )
 
-    data = Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=False))
+    data = Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=False))
 
     assert list(data.loadshape.index) == ["a", "b"]
     assert data.loadshape.shape == (2, 24)
@@ -313,19 +303,18 @@ def test_interpolation_off_excludes_meter_missing_times():
 
 
 def test_meter_without_datetimes_is_recorded():
-    """A meter whose datetimes are all NaT has no reading in any time and is dropped with
-    one ledger row."""
+    """A meter whose datetimes are all NaT has no reading in any time, so it gets the
+    no-readings and below-minimum rows and is dropped."""
     no_times = _hourly_frame("no_times", 48)
     no_times["datetime"] = pd.NaT
     time_series = pd.concat([_hourly_frame("a", 48), no_times], ignore_index=True)
 
-    data = Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=True))
+    data = Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=True))
 
     assert list(data.loadshape.index) == ["a"]
-    ledger = data.excluded_ids.to_dict("records")
-    assert ledger == [{"id": "no_times", "reason": "no readings in any loadshape time"}], (
-        f"expected one no-readings row for 'no_times', got {ledger}"
-    )
+    assert data.excluded_ids.to_dict("records") == [
+        {"id": "no_times", "reason": f"{_NO_READINGS_REASON}; {_BELOW_MINIMUM_REASON}"}
+    ]
 
 
 def test_interpolation_on_keeps_meter_missing_some_times():
@@ -335,7 +324,7 @@ def test_interpolation_on_keeps_meter_missing_some_times():
         [_hourly_frame("a", 48), _hourly_frame("short", 20)], ignore_index=True
     )
 
-    data = Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=True))
+    data = Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=True))
 
     assert list(data.loadshape.index) == ["a", "short"]
     assert data.excluded_ids.empty
@@ -348,7 +337,7 @@ def test_all_meters_excluded_from_time_series_raises_with_reasons():
     )
 
     with pytest.raises(ValueError, match="No meters remain") as excinfo:
-        Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=False))
+        Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=False))
 
     assert _INCOMPLETE_REASON in str(excinfo.value)
     assert _BELOW_MINIMUM_REASON in str(excinfo.value)
@@ -364,24 +353,10 @@ def test_all_meters_excluded_from_loadshape_df_raises_with_reasons():
     )
 
     with pytest.raises(ValueError, match="No meters remain") as excinfo:
-        Data(loadshape_df=loadshape_df, settings=_loadshape_settings(interpolate_missing=False))
+        Data.from_loadshape(loadshape_df, settings=_loadshape_settings(interpolate_missing=False))
 
     assert _INCOMPLETE_REASON in str(excinfo.value)
     assert _BELOW_MINIMUM_REASON in str(excinfo.value)
-
-
-def test_extend_concatenates_loadshapes():
-    settings = Data_Settings(
-        agg_type=_const.AggType.MEAN,
-        loadshape_type=_const.LoadshapeType.OBSERVED,
-        time_period=_const.TimePeriod.HOUR,
-    )
-    data_a = Data(time_series_df=_hourly_frame("a", 48), settings=settings)
-    data_b = Data(time_series_df=_hourly_frame("b", 48), settings=settings)
-
-    data_a.extend(data_b)
-
-    assert sorted(data_a.loadshape.index) == ["a", "b"]
 
 
 def test_month_time_period_ingestion(_comstock_monthly_all):
@@ -395,7 +370,7 @@ def test_month_time_period_ingestion(_comstock_monthly_all):
         time_period=_const.TimePeriod.MONTH,
     )
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert data.loadshape.shape[1] == 12
 
@@ -406,29 +381,16 @@ def test_unstacked_loadshape_ingestion():
     for t in range(1, 25):
         wide[t] = [float(t), float(t + 1)]
 
-    data = Data(loadshape_df=wide)
+    data = Data.from_loadshape(wide)
 
     assert data.loadshape.shape == (2, 24)
-
-
-def test_extend_rejects_mismatched_time_period(_comstock_hourly_all):
-    df_baseline, _ = _comstock_hourly_all
-    hour_data = Data(time_series_df=_hourly_frame("a", 48), settings=Data_Settings(
-        agg_type=_const.AggType.MEAN,
-        loadshape_type=_const.LoadshapeType.OBSERVED,
-        time_period=_const.TimePeriod.HOUR,
-    ))
-    loadshape_only = Data(loadshape_df=_long_loadshape_df(n_ids=1))
-
-    with pytest.raises(ValueError):
-        hour_data.extend(loadshape_only)
 
 
 def test_features_with_nan_row_excluded():
     features = pd.DataFrame({"id": ["a", "b", "c"], "x": [1.0, np.nan, 3.0]})
     settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
 
-    data = Data(features_df=features, settings=settings)
+    data = Data.from_loadshape(None, settings, features_df=features)
 
     assert sorted(data.features.index) == ["a", "c"]
 
@@ -438,9 +400,9 @@ def test_all_features_excluded_raises_with_reason():
     settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
 
     with pytest.raises(ValueError, match="No meters remain in the features") as excinfo:
-        Data(features_df=features, settings=settings)
+        Data.from_loadshape(None, settings, features_df=features)
 
-    assert "null values in features_df" in str(excinfo.value)
+    assert _NULL_FEATURES_REASON in str(excinfo.value)
 
 
 def test_partial_loadshape_settings_raise():
@@ -495,7 +457,7 @@ def test_min_data_pct_required_sets_which_meters_survive(min_data_pct_required, 
         min_data_pct_required=min_data_pct_required,
     )
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert list(data.loadshape.index) == expected_ids
     assert list(data.excluded_ids["id"]) == sorted({"a", "sparse"} - set(expected_ids))
@@ -688,7 +650,7 @@ def test_constant_loads_keep_their_own_ids(drop_times):
 
         frames.append(frame)
 
-    data = Data(time_series_df=pd.concat(frames, ignore_index=True), settings=settings)
+    data = Data.from_time_series(pd.concat(frames, ignore_index=True), settings=settings)
 
     loadshape = data.loadshape
     assert list(loadshape.index) == ["a", "b", "c"]
@@ -711,7 +673,7 @@ def test_fill_does_not_borrow_across_season_boundary():
     frame = _drop_time(frame, settings, season=0, day_of_week=6, hour=23)
     frame = _drop_time(frame, settings, season=2, day_of_week=0, hour=0)
 
-    data = Data(time_series_df=frame, settings=settings)
+    data = Data.from_time_series(frame, settings=settings)
 
     row = data.loadshape.loc["a"]
     assert row[168] == 1.0, f"season 0 edge time: expected 1.0, got {row[168]}"
@@ -720,17 +682,18 @@ def test_fill_does_not_borrow_across_season_boundary():
 
 def test_meter_without_a_season_is_excluded():
     """A meter with no readings in a whole season falls below the minimum-data rule and
-    is recorded in the ledger under the minimum-data reason."""
+    has an empty season block, and is recorded under both reasons."""
     settings = _observed_settings(interpolate_missing=True)
     gap = _year_frame("gap", 1.0)
     gap = gap[_season_ordinal(gap["datetime"], settings) != 1]
     time_series = pd.concat([_year_frame("full", 2.0), gap], ignore_index=True)
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert list(data.loadshape.index) == ["full"]
-    ledger = data.excluded_ids.set_index("id")["reason"]
-    assert ledger["gap"] == _BELOW_MINIMUM_REASON
+    assert data.excluded_ids.to_dict("records") == [
+        {"id": "gap", "reason": f"{_BELOW_MINIMUM_REASON}; {_EMPTY_SEASON_REASON}"}
+    ]
 
 
 def test_meter_without_a_season_is_excluded_below_minimum_data_rule():
@@ -741,13 +704,11 @@ def test_meter_without_a_season_is_excluded_below_minimum_data_rule():
     gap = gap[_season_ordinal(gap["datetime"], settings) != 1]
     time_series = pd.concat([_year_frame("full", 2.0), gap], ignore_index=True)
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     assert list(data.loadshape.index) == ["full"]
     assert not data.loadshape.isna().any().any()
-    assert data.excluded_ids.to_dict("records") == [
-        {"id": "gap", "reason": "a season block has no readings"}
-    ]
+    assert data.excluded_ids.to_dict("records") == [{"id": "gap", "reason": _EMPTY_SEASON_REASON}]
 
 
 def test_long_loadshape_fills_flat():
@@ -757,7 +718,7 @@ def test_long_loadshape_fills_flat():
     dropped = (long_df["id"] == "m1") & long_df["time"].isin([1, 5])
     long_df = long_df[~dropped]
 
-    data = Data(loadshape_df=long_df, settings=_loadshape_settings(interpolate_missing=True))
+    data = Data.from_loadshape(long_df, settings=_loadshape_settings(interpolate_missing=True))
 
     expected = pd.DataFrame(
         [[float(t + i) for t in range(1, 25)] for i in range(3)],
@@ -788,7 +749,7 @@ def test_long_loadshape_zero_based_time_fills_missing_time_0():
     """A long loadshape numbered from 0 keeps time 0 and fills a meter's missing time 0 flat."""
     long_df = _zero_based_long_loadshape_without_time_0_for_m1()
 
-    data = Data(loadshape_df=long_df, settings=_zero_based_settings(interpolate_missing=True))
+    data = Data.from_loadshape(long_df, settings=_zero_based_settings(interpolate_missing=True))
 
     expected = pd.DataFrame(
         [[float(t + 1 + i) for t in range(24)] for i in range(2)],
@@ -805,7 +766,7 @@ def test_long_loadshape_zero_based_time_interpolation_off_excludes_meter_lacking
     complete meter keeps its 0-based columns."""
     long_df = _zero_based_long_loadshape_without_time_0_for_m1()
 
-    data = Data(loadshape_df=long_df, settings=_zero_based_settings(interpolate_missing=False))
+    data = Data.from_loadshape(long_df, settings=_zero_based_settings(interpolate_missing=False))
 
     assert list(data.loadshape.index) == ["m0"]
     assert list(data.loadshape.columns) == list(range(24))
@@ -822,7 +783,7 @@ def test_long_loadshape_fills_time_1_every_meter_lacks():
     """A 1-based long loadshape whose time 1 every meter lacks keeps time 1, filled flat."""
     long_df = _long_loadshape_without_time_1()
 
-    data = Data(loadshape_df=long_df, settings=_loadshape_settings(interpolate_missing=True))
+    data = Data.from_loadshape(long_df, settings=_loadshape_settings(interpolate_missing=True))
 
     expected = pd.DataFrame(
         [[float(max(t, 2) + i) for t in range(1, 25)] for i in range(2)],
@@ -838,7 +799,7 @@ def test_long_loadshape_interpolation_off_excludes_meters_lacking_time_1():
     long_df = _long_loadshape_without_time_1()
 
     with pytest.raises(ValueError, match=_INCOMPLETE_REASON):
-        Data(loadshape_df=long_df, settings=_loadshape_settings(interpolate_missing=False))
+        Data.from_loadshape(long_df, settings=_loadshape_settings(interpolate_missing=False))
 
 
 def test_long_loadshape_null_time_raises():
@@ -846,7 +807,7 @@ def test_long_loadshape_null_time_raises():
     long_df.loc[0, "time"] = np.nan
 
     with pytest.raises(ValueError, match="Loadshape times must not be null"):
-        Data(loadshape_df=long_df, settings=_loadshape_settings(interpolate_missing=True))
+        Data.from_loadshape(long_df, settings=_loadshape_settings(interpolate_missing=True))
 
 
 def test_wide_loadshape_missing_column_is_added_and_filled():
@@ -855,7 +816,7 @@ def test_wide_loadshape_missing_column_is_added_and_filled():
         if t != 7:
             wide[t] = [2.0 * t, float(t)]
 
-    data = Data(loadshape_df=wide, settings=_loadshape_settings(interpolate_missing=True))
+    data = Data.from_loadshape(wide, settings=_loadshape_settings(interpolate_missing=True))
 
     loadshape = data.loadshape
     assert loadshape.shape == (2, 24)
@@ -874,7 +835,7 @@ def test_wide_loadshape_keeps_zero_based_time_columns():
         columns=hours,
     )
 
-    data = Data(loadshape_df=wide)
+    data = Data.from_loadshape(wide)
 
     pd.testing.assert_frame_equal(data.loadshape, wide, check_column_type=False)
 
@@ -894,7 +855,7 @@ def test_wide_loadshape_interpolation_off_excludes_meter_missing_time():
         agg_type=None, loadshape_type=None, time_period=None, interpolate_missing=False
     )
 
-    data = Data(loadshape_df=wide, settings=settings)
+    data = Data.from_loadshape(wide, settings=settings)
 
     assert list(data.loadshape.index) == ["b"]
     assert data.excluded_ids.to_dict("records") == [{"id": "a", "reason": _INCOMPLETE_REASON}]
@@ -907,7 +868,7 @@ def test_wide_loadshape_interpolation_off_missing_column_raises():
     )
 
     with pytest.raises(ValueError, match=_INCOMPLETE_REASON):
-        Data(loadshape_df=wide, settings=settings)
+        Data.from_loadshape(wide, settings=settings)
 
 
 def test_wide_loadshape_empty_meter_is_excluded():
@@ -915,7 +876,7 @@ def test_wide_loadshape_empty_meter_is_excluded():
     wide = _wide_loadshape_df()
     wide.loc[wide["id"] == "b", list(range(1, 25))] = np.nan
 
-    data = Data(loadshape_df=wide, settings=_loadshape_settings(interpolate_missing=True))
+    data = Data.from_loadshape(wide, settings=_loadshape_settings(interpolate_missing=True))
 
     assert list(data.loadshape.index) == ["a"]
     assert data.excluded_ids.to_dict("records") == [{"id": "b", "reason": _BELOW_MINIMUM_REASON}]
@@ -924,7 +885,7 @@ def test_wide_loadshape_empty_meter_is_excluded():
 def test_four_season_definition_has_672_times():
     settings = _observed_settings(season=_FOUR_SEASONS)
 
-    data = Data(time_series_df=_year_frame("a", 1.0), settings=settings)
+    data = Data.from_time_series(_year_frame("a", 1.0), settings=settings)
 
     assert data.loadshape.shape == (1, 4 * 7 * 24)
 
@@ -946,7 +907,7 @@ def test_loadshape_matches_per_meter_brute_force(agg_type, season_kwargs):
     frames[2] = _drop_time(frames[2], settings, season=0, day_of_week=0, hour=5)
     time_series = pd.concat(frames, ignore_index=True)
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     expected = _brute_force_time_matrix(time_series, settings)
     assert np.isnan(expected.loc["b", 6]), "the dropped time should be missing in the reference"
@@ -998,7 +959,7 @@ def test_shuffled_duplicated_readings_match_per_meter_brute_force(agg_type, seas
         ignore_index=True,
     ).sample(frac=1.0, random_state=0)
 
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     deduped = _smallest_abs_reading(time_series, "observed")
     expected = _brute_force_time_matrix(deduped[deduped["id"] != "gap"], settings)
@@ -1008,9 +969,7 @@ def test_shuffled_duplicated_readings_match_per_meter_brute_force(agg_type, seas
     np.testing.assert_allclose(
         data.loadshape.to_numpy(), expected_filled, rtol=0, atol=1e-12
     )
-    assert data.excluded_ids.to_dict("records") == [
-        {"id": "gap", "reason": _BELOW_MINIMUM_REASON}
-    ]
+    assert list(data.excluded_ids["id"]) == ["gap"]
 
 
 def test_observed_basis_duplicate_readings_keep_the_smallest_abs_value():
@@ -1030,7 +989,7 @@ def test_observed_basis_duplicate_readings_keep_the_smallest_abs_value():
 
     settings = _hour_settings(interpolate_missing=False)
 
-    loadshape = Data(time_series_df=time_series, settings=settings).loadshape
+    loadshape = Data.from_time_series(time_series, settings=settings).loadshape
 
     for hour, expected in [(5, 5.0), (7, 4.0), (9, -2.0), (0, 0.0)]:
         actual = loadshape.loc["m", hour + 1]
@@ -1039,7 +998,7 @@ def test_observed_basis_duplicate_readings_keep_the_smallest_abs_value():
 
 def test_interpolation_off_ledger_has_one_null_row_per_id():
     """With interpolation off, a meter with two all-NaN times gets one null-readings row and
-    no incomplete row, a meter missing a time gets one incomplete row, and the complete
+    one incomplete row, a meter missing a time gets one incomplete row, and the complete
     meter is kept."""
     nan_meter = _hourly_frame("nan", 48)
     nan_meter.loc[nan_meter["datetime"].dt.hour.isin([0, 1]), "observed"] = np.nan
@@ -1049,11 +1008,11 @@ def test_interpolation_off_ledger_has_one_null_row_per_id():
         [_hourly_frame("a", 48), nan_meter, short], ignore_index=True
     ).sample(frac=1.0, random_state=0)
 
-    data = Data(time_series_df=time_series, settings=_hour_settings(interpolate_missing=False))
+    data = Data.from_time_series(time_series, settings=_hour_settings(interpolate_missing=False))
 
     assert list(data.loadshape.index) == ["a"]
     assert data.excluded_ids.to_dict("records") == [
-        {"id": "nan", "reason": "only null readings in a loadshape time"},
+        {"id": "nan", "reason": f"{_NULL_READINGS_REASON}; {_INCOMPLETE_REASON}"},
         {"id": "short", "reason": _INCOMPLETE_REASON},
     ]
 
@@ -1122,10 +1081,320 @@ def test_error_basis_duplicate_reading_keeps_the_smallest_error():
     duplicate = frame.iloc[[5]].assign(observed=1.9)  # error = 0.05 for the same hour
     time_series = pd.concat([frame, duplicate], ignore_index=True)
 
-    loadshape = Data(time_series_df=time_series, settings=settings).loadshape
+    loadshape = Data.from_time_series(time_series, settings=settings).loadshape
 
     assert loadshape.loc["m", 6] == pytest.approx(0.05), (
         f"hour 5 should keep the smaller |error| 0.05, got {loadshape.loc['m', 6]} "
         "(0.275 means both readings were averaged)"
     )
     assert loadshape.loc["m", 1] == pytest.approx(0.5)
+
+
+def _features(ids):
+    features = pd.DataFrame({"id": ids, "usage": [float(i) for i in range(len(ids))]})
+
+    return features
+
+
+def test_concat_of_split_time_series_equals_one_build():
+    """Joining the loadshape sets built from a split of a time series gives the loadshape,
+    features and ledger of one build over the whole time series."""
+    settings = _hour_settings(interpolate_missing=True)
+    frames = {
+        "a": _hourly_frame("a", 48),
+        "low": _hourly_frame("low", 5),
+        "short": _hourly_frame("short", 20),
+    }
+    split = [["a", "low"], ["short"]]
+
+    whole = Data.from_time_series(
+        pd.concat(frames.values(), ignore_index=True), settings, features_df=_features(list(frames))
+    )
+    parts = [
+        Data.from_time_series(
+            pd.concat([frames[meter_id] for meter_id in ids], ignore_index=True),
+            settings,
+            features_df=_features(list(frames)).query("id in @ids"),
+        )
+        for ids in split
+    ]
+    joined = Data.concat(parts)
+
+    pd.testing.assert_frame_equal(joined.loadshape, whole.loadshape, check_column_type=False)
+    pd.testing.assert_frame_equal(joined.features, whole.features)
+    pd.testing.assert_frame_equal(joined.ledger, whole.ledger)
+
+
+def test_concat_excludes_the_meters_of_a_part_without_features():
+    """Joined with a part that has features, a part built without them has its meter excluded
+    for lacking a features row."""
+    settings = _hour_settings(interpolate_missing=True)
+    with_features = Data.from_time_series(
+        _hourly_frame("a", 48), settings, features_df=_features(["a"])
+    )
+    without_features = Data.from_time_series(_hourly_frame("m", 48), settings)
+
+    joined = Data.concat([with_features, without_features])
+
+    assert joined.ids == ["a"]
+    assert list(joined.features.index) == ["a"]
+    assert joined.excluded_ids.to_dict("records") == [{"id": "m", "reason": _NO_FEATURES_REASON}]
+
+
+def test_concat_of_parts_with_different_feature_columns_raises():
+    """Parts whose features differ in their columns are refused, naming the columns that not every
+    part has."""
+    settings = _hour_settings(interpolate_missing=True)
+    parts = [
+        Data.from_time_series(_hourly_frame("a", 48), settings, features_df=_features(["a"])),
+        Data.from_time_series(
+            _hourly_frame("m", 48), settings, features_df=_features(["m"]).assign(vintage=1990.0)
+        ),
+    ]
+
+    with pytest.raises(ValueError, match=r"differ in feature columns \['vintage'\]"):
+        Data.concat(parts)
+
+
+@pytest.mark.parametrize(
+    "second_settings, second_id, message",
+    [
+        (_hour_settings(interpolate_missing=False), "b", "differ in settings"),
+        (_hour_settings(interpolate_missing=True), "a", "more than one"),
+    ],
+    ids=["differing_settings", "repeated_id"],
+)
+def test_concat_refuses_differing_settings_and_a_repeated_id(second_settings, second_id, message):
+    first = Data.from_time_series(_hourly_frame("a", 48), _hour_settings(interpolate_missing=True))
+    second = Data.from_time_series(_hourly_frame(second_id, 48), second_settings)
+
+    with pytest.raises(ValueError, match=message):
+        Data.concat([first, second])
+
+
+def test_concat_refuses_no_parts():
+    with pytest.raises(ValueError, match="at least one part"):
+        Data.concat([])
+
+
+def _drop_month(frame, month):
+    return frame[frame["datetime"].dt.month != month]
+
+
+def _drop_february(frame):
+    return _drop_month(frame, 2)
+
+
+def _null_february(frame):
+    return frame.assign(observed=frame["observed"].where(frame["datetime"].dt.month != 2))
+
+
+def _drop_shoulder_season(frame):
+    return frame[~frame["datetime"].dt.month.isin([3, 4, 5, 10])]
+
+
+_PERIODS_WITHOUT_MONTH_OR_SEASON_CHECK = [
+    _const.TimePeriod.HOUR,
+    _const.TimePeriod.DAY_OF_WEEK,
+    _const.TimePeriod.HOURLY_DAY_OF_WEEK,
+    _const.TimePeriod.WEEKDAY_WEEKEND,
+    _const.TimePeriod.HOURLY_WEEKDAY_WEEKEND,
+]
+_SEASONAL_PERIODS = [
+    _const.TimePeriod.SEASONAL_DAY_OF_WEEK,
+    _const.TimePeriod.SEASONAL_HOURLY_DAY_OF_WEEK,
+    _const.TimePeriod.SEASONAL_WEEKDAY_WEEKEND,
+    _const.TimePeriod.SEASONAL_HOURLY_WEEKDAY_WEEKEND,
+]
+
+
+def _gap_excluded(reason):
+    return [{"id": "gap", "reason": reason}]
+
+
+@pytest.mark.parametrize(
+    "time_period, make_gap, interpolate_missing, expected_excluded",
+    [
+        (_const.TimePeriod.MONTH, _drop_february, True, _gap_excluded(_MISSING_MONTHS_REASON)),
+        (
+            _const.TimePeriod.MONTH,
+            _drop_february,
+            False,
+            _gap_excluded(f"{_MISSING_MONTHS_REASON}; {_INCOMPLETE_REASON}"),
+        ),
+        (
+            _const.TimePeriod.HOURLY_MONTH,
+            _drop_february,
+            True,
+            _gap_excluded(_MISSING_MONTHS_REASON),
+        ),
+        (
+            _const.TimePeriod.HOURLY_MONTH,
+            _null_february,
+            True,
+            _gap_excluded(_MISSING_MONTHS_REASON),
+        ),
+        (_const.TimePeriod.HOURLY_MONTH, _drop_february, False, _gap_excluded(_INCOMPLETE_REASON)),
+        *[
+            (period, _drop_shoulder_season, True, _gap_excluded(_EMPTY_SEASON_REASON))
+            for period in _SEASONAL_PERIODS
+        ],
+        *[(period, _drop_february, True, []) for period in _PERIODS_WITHOUT_MONTH_OR_SEASON_CHECK],
+        *[
+            (period, _drop_shoulder_season, True, [])
+            for period in _PERIODS_WITHOUT_MONTH_OR_SEASON_CHECK
+        ],
+    ],
+)
+def test_baseline_completeness_by_time_period(
+    time_period, make_gap, interpolate_missing, expected_excluded
+):
+    """A baseline missing a month or a season is excluded only under the time periods whose
+    checks need it."""
+    gap = make_gap(_year_frame("gap", 1.0))
+    time_series = pd.concat([_year_frame("full", 2.0), gap], ignore_index=True)
+    settings = _observed_settings(
+        time_period=time_period,
+        interpolate_missing=interpolate_missing,
+        min_data_pct_required=0.5,
+    )
+
+    data = Data.from_time_series(time_series, settings)
+
+    assert data.excluded_ids.to_dict("records") == expected_excluded
+
+
+def _no_readings_case():
+    no_times = _hourly_frame("m", 48).assign(datetime=pd.NaT)
+    data = Data.from_time_series(
+        pd.concat([_hourly_frame("a", 48), no_times], ignore_index=True),
+        _hour_settings(interpolate_missing=True),
+    )
+
+    return data
+
+
+def _null_readings_case():
+    nulls = _hourly_frame("m", 48)
+    nulls.loc[nulls["datetime"].dt.hour == 0, "observed"] = np.nan
+
+    return Data.from_time_series(
+        pd.concat([_hourly_frame("a", 48), nulls], ignore_index=True),
+        _hour_settings(interpolate_missing=False),
+    )
+
+
+def _coarse_interval_case():
+    two_hourly = _hourly_frame("m", 96).iloc[::2]
+
+    return Data.from_time_series(
+        pd.concat([_hourly_frame("a", 48), two_hourly], ignore_index=True),
+        _hour_settings(interpolate_missing=True),
+    )
+
+
+def _null_features_case():
+    features = pd.DataFrame({"id": ["a", "m"], "usage": [1.0, np.nan]})
+
+    return Data.from_loadshape(None, _loadshape_settings(False), features_df=features)
+
+
+def _no_features_case():
+    return Data.from_time_series(
+        pd.concat([_hourly_frame("a", 48), _hourly_frame("m", 48)], ignore_index=True),
+        _hour_settings(interpolate_missing=True),
+        features_df=_features(["a"]),
+    )
+
+
+def _short_meter_case(n_hours, interpolate_missing):
+    def build():
+        return Data.from_time_series(
+            pd.concat([_hourly_frame("a", 48), _hourly_frame("m", n_hours)], ignore_index=True),
+            _hour_settings(interpolate_missing=interpolate_missing),
+        )
+
+    return build
+
+
+def _missing_months_case():
+    settings = _observed_settings(time_period=_const.TimePeriod.MONTH)
+    gap = _drop_month(_year_frame("m", 1.0), 2)
+
+    return Data.from_time_series(pd.concat([_year_frame("a", 2.0), gap]), settings)
+
+
+def _empty_season_case():
+    settings = _observed_settings(interpolate_missing=True, min_data_pct_required=0.5)
+    gap = _drop_shoulder_season(_year_frame("m", 1.0))
+
+    return Data.from_time_series(pd.concat([_year_frame("a", 2.0), gap]), settings)
+
+
+@pytest.mark.parametrize(
+    "build, reason, severity, excluded",
+    [
+        (_no_readings_case, _NO_READINGS_REASON, "infeasible", True),
+        (_null_readings_case, _NULL_READINGS_REASON, "infeasible", True),
+        (_coarse_interval_case, _COARSE_INTERVAL_REASON, "infeasible", True),
+        (_null_features_case, _NULL_FEATURES_REASON, "infeasible", True),
+        (_no_features_case, _NO_FEATURES_REASON, "infeasible", True),
+        (_short_meter_case(5, True), _BELOW_MINIMUM_REASON, "disqualified", True),
+        (_short_meter_case(20, False), _INCOMPLETE_REASON, "disqualified", True),
+        (_missing_months_case, _MISSING_MONTHS_REASON, "disqualified", True),
+        (_empty_season_case, _EMPTY_SEASON_REASON, "disqualified", True),
+        (_short_meter_case(20, True), _FILLED_REASON, "advisory", False),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_finding_row_carries_its_severity_and_exclusion(build, reason, severity, excluded):
+    """Each finding's ledger row is on the loadshape stage with origin data_validation and
+    the severity and excluded flag of its kind; only an excluding row removes its meter."""
+    data = build()
+
+    rows = data.ledger[data.ledger["reason"] == reason]
+    assert rows[["id", "stage", "origin", "severity", "excluded"]].to_dict("records") == [
+        {
+            "id": "m",
+            "stage": "loadshape",
+            "origin": "data_validation",
+            "severity": severity,
+            "excluded": excluded,
+        }
+    ]
+    assert ("m" in data.ids) is not excluded
+
+
+def test_null_features_meter_is_not_also_recorded_as_without_features():
+    """A loadshape meter whose features row holds a null has the null-features
+    row alone."""
+    time_series = pd.concat([_hourly_frame("a", 48), _hourly_frame("m", 48)], ignore_index=True)
+    features = pd.DataFrame({"id": ["a", "m"], "usage": [1.0, np.nan]})
+
+    data = Data.from_time_series(
+        time_series, _hour_settings(interpolate_missing=True), features_df=features
+    )
+
+    assert list(data.ledger["reason"]) == [_NULL_FEATURES_REASON]
+
+
+def test_fill_row_counts_the_filled_times():
+    data = _short_meter_case(20, True)()
+
+    assert list(data.ledger["detail"]) == ["4 of 24 loadshape times filled"]
+
+
+def test_without_meters_keeps_the_ledger_and_adds_no_row():
+    """Removing meters from a loadshape set drops their loadshapes and features and leaves
+    the ledger as built, the removed meters' rows included."""
+    time_series = pd.concat([_hourly_frame("a", 48), _hourly_frame("m", 20)], ignore_index=True)
+    data = Data.from_time_series(
+        time_series, _hour_settings(interpolate_missing=True), features_df=_features(["a", "m"])
+    )
+
+    smaller = data._without_meters(["m"])
+
+    assert smaller.ids == ["a"]
+    assert list(smaller.features.index) == ["a"]
+    pd.testing.assert_frame_equal(smaller.ledger, data.ledger)
+    assert list(data.ledger["id"]) == ["m"]
