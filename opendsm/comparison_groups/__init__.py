@@ -12,16 +12,16 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-from opendsm.comparison_groups.cg_clustering import *
-from opendsm.comparison_groups.individual_meter_matching import *
+from opendsm.comparison_groups.selection.cg_clustering import *
+from opendsm.comparison_groups.selection.individual_meter_matching import *
 
-from opendsm.comparison_groups.stratified_sampling import (
+from opendsm.comparison_groups.selection.stratified_sampling import (
     Stratified_Sampling,
     SS_Settings, 
     DSS_Settings
 )
 
-from opendsm.comparison_groups.random_sampling import (
+from opendsm.comparison_groups.selection.random_sampling import (
     Random_Sampling,
     RS_Settings,
 )

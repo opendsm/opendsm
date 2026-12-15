@@ -23,7 +23,7 @@ from opendsm.comparison_groups.common import const as _const
 
 
 
-_SAVINGS_FIXTURE_DIR = pathlib.Path(__file__).parent / "savings" / "fixtures"
+_CORRECTION_FIXTURE_DIR = pathlib.Path(__file__).parent / "correction" / "fixtures"
 
 
 def _hour_loadshape_data(df_baseline, meter_ids):
@@ -43,7 +43,7 @@ def model_correction_inputs():
     """Committed single-timestep real-ComStock ``model_correction`` inputs by
     model frequency, loaded once."""
     inputs = {
-        model_frequency: np.load(_SAVINGS_FIXTURE_DIR / f"model_correction_{model_frequency}.npz")
+        model_frequency: np.load(_CORRECTION_FIXTURE_DIR / f"model_correction_{model_frequency}.npz")
         for model_frequency in ("hourly", "daily", "billing")
     }
 
