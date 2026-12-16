@@ -47,7 +47,7 @@ dev = [
   "pytest-cov>=7.0.0",
   "pytest-profiling",
   "pytest-xdist",
-  "syrupy>=5,<7",
+  "syrupy>=5,<8",
   "tox",
   "twine",
 ]
