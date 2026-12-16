@@ -24,7 +24,7 @@ import numpy as np
 import pytest
 
 from opendsm.common.stats.outliers_transformed import remove_outliers, _TRANSFORMS
-from opendsm.comparison_groups.savings.settings import TransformChoice
+from opendsm.comparison_groups.correction.settings import TransformChoice
 
 
 # Strictly positive so the Box-Cox transforms are exercised rather than

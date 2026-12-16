@@ -20,10 +20,11 @@ import pytest
 
 from opendsm.comparison_groups.common import Data, Data_Settings
 from opendsm.comparison_groups.common import const as _const
+from .pinned_variants import ComStockData, build_variant, load_models_fixture
 
 
 
-_SAVINGS_FIXTURE_DIR = pathlib.Path(__file__).parent / "savings" / "fixtures"
+_CORRECTION_FIXTURE_DIR = pathlib.Path(__file__).parent / "correction" / "fixtures"
 
 
 def _hour_loadshape_data(df_baseline, meter_ids):
@@ -33,9 +34,40 @@ def _hour_loadshape_data(df_baseline, meter_ids):
         time_period=_const.TimePeriod.HOUR,
     )
     time_series = df_baseline.loc[meter_ids].reset_index()[["id", "datetime", "observed"]]
-    data = Data(time_series_df=time_series, settings=settings)
+    data = Data.from_time_series(time_series, settings=settings)
 
     return data
+
+
+@pytest.fixture(scope="session")
+def comstock(_comstock_daily_all, _comstock_monthly_all, _comstock_hourly_all):
+    return ComStockData(_comstock_daily_all, _comstock_monthly_all, _comstock_hourly_all)
+
+
+@pytest.fixture(scope="session")
+def pinned_models_and_selections():
+    return load_models_fixture()
+
+
+@pytest.fixture(scope="session")
+def serialized_models(pinned_models_and_selections):
+    return pinned_models_and_selections["models"]
+
+
+@pytest.fixture(scope="session")
+def pinned_variant(comstock, pinned_models_and_selections):
+    """``pinned_variant(name)`` returns the variant's dict of ``treatment``, ``pool`` and
+    ``selection``, built once per session; tests must not mutate it."""
+    cache = {}
+    populations = {}
+
+    def build(name):
+        if name not in cache:
+            cache[name] = build_variant(name, comstock, pinned_models_and_selections, populations)
+
+        return cache[name]
+
+    return build
 
 
 @pytest.fixture(scope="session")
@@ -43,7 +75,9 @@ def model_correction_inputs():
     """Committed single-timestep real-ComStock ``model_correction`` inputs by
     model frequency, loaded once."""
     inputs = {
-        model_frequency: np.load(_SAVINGS_FIXTURE_DIR / f"model_correction_{model_frequency}.npz")
+        model_frequency: np.load(
+            _CORRECTION_FIXTURE_DIR / f"model_correction_{model_frequency}.npz"
+        )
         for model_frequency in ("hourly", "daily", "billing")
     }
 
@@ -87,7 +121,7 @@ def stratified_feature_loadshape_data():
         ]
         loadshape = pd.DataFrame(rows)
         settings = Data_Settings(agg_type=None, loadshape_type=None, time_period=None)
-        data = Data(loadshape_df=loadshape, features_df=features, settings=settings)
+        data = Data.from_loadshape(loadshape, features_df=features, settings=settings)
 
         return data
 
@@ -123,6 +157,25 @@ def cg_pool_of(_comstock_hourly_all):
         return pool
 
     return _pool
+
+
+@pytest.fixture
+def patch_predicted(monkeypatch):
+    """Patch a model's ``predict`` for the test: ``patch_predicted(model, edit)``
+    makes it return its output with ``edit`` applied to the ``predicted`` column."""
+
+    def patch(model, edit):
+        predict = model.predict
+
+        def patched(*args, **kwargs):
+            output = predict(*args, **kwargs).copy()
+            output["predicted"] = edit(output["predicted"])
+
+            return output
+
+        monkeypatch.setattr(model, "predict", patched)
+
+    return patch
 
 
 @pytest.fixture

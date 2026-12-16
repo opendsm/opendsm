@@ -90,18 +90,8 @@ class Weekday_Weekend_Definition(BaseSettings):
     
 
 class Data_Settings(BaseSettings):
-    """maximum number of meters to be used in the comparison pool"""
-    max_pool_size: int = pydantic.Field(
-        default=10000,
-        ge=1,
-        validate_default=True,
-    )
-
-    """seed for comparison-pool trimming; None draws fresh entropy each run"""
-    seed: Optional[int] = pydantic.Field(
-        default=None,
-        validate_default=True,
-    )
+    """Loadshape settings: aggregation, loadshape type, time period, missing-time handling,
+    and the season and weekday/weekend definitions."""
 
     """aggregation type for the loadshape"""
     agg_type: Optional[_const.AggType] = pydantic.Field(
