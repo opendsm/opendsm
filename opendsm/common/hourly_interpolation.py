@@ -21,8 +21,11 @@ import numpy.ma as ma
 import pandas as pd
 
 # Unused imports kept for potential future use
-from sklearn.experimental import enable_iterative_imputer
-from sklearn.impute import IterativeImputer
+try:
+    from sklearn.impute import IterativeImputer
+except ImportError:  # scikit-learn < 1.10 exposes it only after the opt-in import
+    from sklearn.experimental import enable_iterative_imputer
+    from sklearn.impute import IterativeImputer
 from sklearn.linear_model import BayesianRidge
 from scipy.interpolate import RBFInterpolator
 
