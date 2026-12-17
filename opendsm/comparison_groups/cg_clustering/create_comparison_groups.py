@@ -54,7 +54,7 @@ class CG_Clustering(Comparison_Group_Algorithm):
         """
         self.comparison_pool_loadshape = comparison_pool_data.loadshape
 
-        # update cluster count
+        # bound the cluster count for this pool; the configured settings stay as given
         algo = f"{self.settings.algorithm_selection.value}"
         algo_settings = getattr(self.settings, algo)
 
@@ -68,13 +68,13 @@ class CG_Clustering(Comparison_Group_Algorithm):
         settings_dict = self.settings.model_dump()
         settings_dict[algo]["n_cluster"]["lower"] = n_cluster_min
         settings_dict[algo]["n_cluster"]["upper"] = n_cluster_max
-        self.settings = _settings.CG_Clustering_Settings(**settings_dict)
+        pool_settings = _settings.CG_Clustering_Settings(**settings_dict)
 
         # perform clustering
         try:
             labels = _cluster(
                 self.comparison_pool_loadshape,
-                self.settings
+                pool_settings
             )
         except ClusteringError as exc:
             raise ClusteringError(
