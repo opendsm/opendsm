@@ -261,6 +261,28 @@ def test_fast_std_uses_weighted_path_for_nonuniform_weights():
     assert result == pytest.approx(expected)
 
 
+def test_weighted_std_does_not_mutate_caller_weights():
+    """Normalizing weights must not rewrite the caller's array."""
+    x = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    weights = np.array([2.0, 2.0, 1.0, 1.0, 4.0])
+    original = weights.copy()
+
+    weighted_std(x, weights)
+
+    np.testing.assert_array_equal(weights, original)
+
+
+def test_fast_std_does_not_mutate_caller_weights():
+    """The weighted fast_std path must not rewrite the caller's array."""
+    x = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    weights = np.array([2.0, 2.0, 1.0, 1.0, 4.0])
+    original = weights.copy()
+
+    fast_std(x, weights)
+
+    np.testing.assert_array_equal(weights, original)
+
+
 def test_weighted_quantile_old_style_matches_numpy_quantile():
     """old_style=True reproduces numpy.quantile's endpoint convention."""
     x = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
