@@ -244,6 +244,32 @@ def test_baseline_metrics_goodness_of_fit_relationships(realistic_baseline):
     assert m.kge <= 1.0
 
 
+def test_r_squared_is_squared_correlation_and_nse_is_residual_r_squared():
+    """Squared correlation can be 1 for a biased affine prediction; nse cannot."""
+    rng = np.random.default_rng(0)
+    observed = rng.normal(10.0, 2.0, 20)
+    predicted = 2.0 * observed - 5.0
+    m = BaselineMetrics(
+        df=pd.DataFrame({"observed": observed, "predicted": predicted}),
+        num_model_params=1,
+    )
+    sse = np.sum((observed - predicted) ** 2)
+    sst = np.sum((observed - observed.mean()) ** 2)
+
+    assert m.r_squared == pytest.approx(1.0)
+    assert m.r_squared == pytest.approx(m.pearson_r**2)
+    assert m.r_squared_adj == pytest.approx(1.0)
+    assert m.nse == pytest.approx(1.0 - sse / sst)
+    assert m.nse < 0.0
+
+    constant = BaselineMetrics(
+        df=pd.DataFrame({"observed": np.ones(8), "predicted": np.ones(8)}),
+        num_model_params=1,
+    )
+    assert np.isnan(constant.r_squared)
+    assert constant.pearson_r == pytest.approx(1.0)
+
+
 def test_baseline_metrics_accuracy_fractions_are_monotone(realistic_baseline):
     """A10 <= A20 <= A30 and each is a fraction in [0, 1]."""
     m = realistic_baseline

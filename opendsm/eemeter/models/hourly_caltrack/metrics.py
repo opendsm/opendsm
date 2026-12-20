@@ -206,11 +206,12 @@ class ModelMetrics(object):
     predicted_cvstd : :any:`float`
         The coefficient of standard deviation of the predicted_input series.
     r_squared : :any:`float`
-        The r-squared of the model from which the predicted_input series was
-        produced.
+        The squared Pearson correlation between the predicted_input and
+        observed_input series. This is not residual ``1 - SSE/SST``.
     r_squared_adj : :any:`float`
-        The r-squared of the predicted_input series relative to the
-        observed_input series, adjusted by the number of parameters in the model.
+        The squared Pearson correlation of the predicted_input series relative
+        to the observed_input series, adjusted by the number of parameters in
+        the model.
     cvrmse : :any:`float`
         The coefficient of variation (root-mean-squared error) of the
         predicted_input series relative to the observed_input series.
