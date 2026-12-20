@@ -4,6 +4,7 @@ Changelog
 Development
 -----------
 
+* Bug fix (`common/stats/basic`): `weighted_std` no longer normalizes the caller's weight array in place.
 * scikit-learn 1.10 (`common/hourly_interpolation`): importing the package no longer warns. scikit-learn 1.10 made `IterativeImputer` stable and warns on the opt-in import, which now runs only on the older versions that need it.
 * Dependency updates: `uv.lock` moves to current releases, which clears the open security advisories on filelock and virtualenv. The Docker image takes uv 0.13.11, and the workflows take setup-python 7.1.0 and gh-action-pypi-publish 1.14.3.
 * Tests (`eemeter/hourly_caltrack`): the two single-record billing savings snapshots compare at `rtol` 1e-3, with an `atol` of 0.6 on every `std` value and of 1e-3 of the mean prediction on the other values in load units, the precision to which a billing fit on 60 days or four records determines its predictions; `pearson_r` keeps the default `atol`, and every other snapshot keeps the 1e-5 defaults. `TolerantJSONSnapshotExtension.with_tolerance` builds the per-test extension from an `atol` per top-level key and per leaf name, and integer leaves compare exactly in every snapshot.

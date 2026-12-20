@@ -117,6 +117,8 @@ def weighted_std(
 ) -> float:
     """Calculate weighted standard deviation with optional normalization.
 
+    Weights are normalized without rewriting the caller's array.
+
     Args:
         x: Input data array
         w: Weights for each data point
@@ -130,7 +132,7 @@ def weighted_std(
 
     w_sum = np.sum(w)
     if w_sum < 1 - w_sum_err or w_sum > 1 + w_sum_err:
-        w /= w_sum
+        w = w / w_sum
 
     if mean is None:
         mean = np.sum(w * x)
