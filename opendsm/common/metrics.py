@@ -298,9 +298,9 @@ class BaselineMetrics(ArbitraryPydanticModel):
     pnrmse_autocorr_adj : float
         Fully adjusted PNRMSE
     r_squared : float
-        Coefficient of determination
+        Squared Pearson correlation between predicted and observed
     r_squared_adj : float
-        Adjusted R-squared
+        Squared Pearson correlation adjusted for the number of model parameters
     mape : float
         Mean absolute percentage error
     smape : float
@@ -823,31 +823,29 @@ class BaselineMetrics(ArbitraryPydanticModel):
 
     @computed_field_cached_property()
     def r_squared(self) -> float:
-        """Calculate coefficient of determination (R²).
+        """Return the squared Pearson correlation between predicted and observed.
 
-        Represents the proportion of variance in the observed data that is
-        predictable from the model. Ranges from 0 to 1, with 1 indicating
-        perfect prediction.
+        This value can equal 1 for a biased prediction. Residual evaluation is
+        provided by ``nse``, subject to that property's existing denominator
+        handling.
 
         Returns
         -------
         float
-            R-squared value.
+            Squared Pearson correlation.
         """
         return self._df[["predicted", "observed"]].corr().iloc[0, 1] ** 2
 
     @computed_field_cached_property()
     def r_squared_adj(self) -> float:
-        """Calculate adjusted R-squared.
+        """Adjust the squared Pearson correlation for the number of model parameters.
 
-        Adjusts R-squared for the number of model parameters, penalizing
-        model complexity. More appropriate than R-squared when comparing
-        models with different numbers of parameters.
+        This adjusts ``r_squared``, which is squared Pearson correlation.
 
         Returns
         -------
         float
-            Adjusted R-squared value.
+            Adjusted squared Pearson correlation.
         """
         n = self.n
         n_adj = self.ddof
